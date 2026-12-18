@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -25,23 +24,21 @@ enum BookingStatus {
 }
 
 model Booking {
-  id                String        @id @default(cuid())
-  fullName          String
-  phoneNumber       String
-  bookingType       BookingType
-  otherRequest      String?
-  eventDate         DateTime?
-  eventLocation     String
-  message           String?
-  status            BookingStatus @default(PENDING)
-  createdAt         DateTime      @default(now())
-  updatedAt         DateTime      @updatedAt
+  id            String        @id @default(cuid())
+  fullName      String
+  phoneNumber   String
+  bookingType   BookingType
+  otherRequest  String?
+  eventDate     DateTime?
+  eventLocation String
+  message       String?
+  status        BookingStatus @default(PENDING)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
 
   @@index([status])
   @@index([createdAt])
 }
-
-
 
 enum TreatCategory {
   CAKES
@@ -78,6 +75,22 @@ enum PaymentStatus {
   REFUNDED
 }
 
+enum PaymentProvider {
+  BACHS
+}
+
+enum WebhookProcessingStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+}
+
+enum EmailDeliveryStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
 model Admin {
   id           String   @id @default(cuid())
   email        String   @unique
@@ -99,61 +112,108 @@ model Treat {
   createdAt   DateTime         @default(now())
   updatedAt   DateTime         @updatedAt
 
-  orderItems  OrderItem[]
+  orderItems OrderItem[]
 
   @@index([category])
+  @@index([subcategory])
   @@index([isActive])
+  @@index([createdAt])
 }
 
 model Order {
-  id              String        @id @default(cuid())
-  trackingCode    String        @unique
+  id           String @id @default(cuid())
+  trackingCode String @unique
+
   fullName        String
   email           String
   phoneNumber     String
   deliveryAddress String
 
-  subtotal        Int
-  deliveryFee     Int            @default(1500)
-  totalAmount     Int
+  subtotal    Int
+  deliveryFee Int @default(1500)
+  totalAmount Int
 
-  status          OrderStatus    @default(PENDING)
-  paymentStatus   PaymentStatus  @default(PENDING)
+  status          OrderStatus     @default(PENDING)
+  paymentStatus   PaymentStatus   @default(PENDING)
+  paymentProvider PaymentProvider @default(BACHS)
 
-  bachsCheckoutId String?        @unique
-  paymentReference String?       @unique
+  bachsCheckoutId  String? @unique
+  checkoutUrl      String?
+  paymentReference String? @unique
 
   reservationExpiresAt DateTime?
-  paidAt          DateTime?
-  createdAt       DateTime       @default(now())
-  updatedAt       DateTime       @updatedAt
+  stockReleasedAt      DateTime?
 
-  items           OrderItem[]
+  paidAt    DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  items       OrderItem[]
+  emailOutbox EmailOutbox[]
 
   @@index([status])
   @@index([paymentStatus])
   @@index([createdAt])
+  @@index([reservationExpiresAt])
+  @@index([email])
 }
 
 model OrderItem {
-  id              String   @id @default(cuid())
-  orderId         String
-  treatId         String?
+  id      String  @id @default(cuid())
+  orderId String
+  treatId String?
 
-  // Preserve product information at the time of purchase.
-  treatName       String
-  unitPrice       Int
-  quantity        Int
-  lineTotal       Int
+  treatName String
+  unitPrice Int
+  quantity  Int
+  lineTotal Int
 
-  order           Order    @relation(fields: [orderId], references: [id])
-  treat           Treat?   @relation(fields: [treatId], references: [id], onDelete: SetNull)
+  order Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  treat Treat? @relation(fields: [treatId], references: [id], onDelete: SetNull)
 
   @@index([orderId])
+  @@index([treatId])
 }
 
 model ProcessedWebhook {
-  id          String   @id
+  id          String                  @id
   eventType   String
-  processedAt DateTime @default(now())
+  status      WebhookProcessingStatus @default(RECEIVED)
+  payload     Json?
+  lastError   String?
+  receivedAt  DateTime                @default(now())
+  processedAt DateTime?
+
+  @@index([status])
+  @@index([receivedAt])
+}
+
+model EmailOutbox {
+  id        String @id @default(cuid())
+  orderId   String
+  recipient String
+  emailType String
+  subject   String
+  html      String
+
+  status        EmailDeliveryStatus @default(PENDING)
+  attempts      Int                 @default(0)
+  nextAttemptAt DateTime            @default(now())
+  sentAt        DateTime?
+  lastError     String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@unique([orderId, recipient, emailType])
+  @@index([status, nextAttemptAt])
+  @@index([orderId])
+}
+
+model StoreSetting {
+  id          String   @id @default("store")
+  deliveryFee Int      @default(1500)
+  updatedAt   DateTime @updatedAt
 }
