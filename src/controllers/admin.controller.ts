@@ -101,7 +101,9 @@ export async function adminLogin(
         token,
         admin: {
           id: admin.id,
+          name: admin.name,
           email: admin.email,
+          role: admin.role,
         },
         expiresIn: "12h",
       },
@@ -135,7 +137,9 @@ export async function getAdminProfile(
       },
       select: {
         id: true,
+        name: true,
         email: true,
+        role: true,
         createdAt: true,
       },
     });
@@ -203,34 +207,57 @@ export async function getAdminOrders(
       return;
     }
 
+    // The admin orders table intentionally contains paid orders only.
+    // Pending, failed, expired and refunded checkouts remain out of this list.
     const where = {
+      paymentStatus: PaymentStatus.PAID,
       ...(status ? { status: status as OrderStatus } : {}),
-      ...(paymentStatus
-        ? { paymentStatus: paymentStatus as PaymentStatus }
-        : {}),
     };
 
-    const [orders, total] = await prisma.$transaction([
+    const paidWhere = { paymentStatus: PaymentStatus.PAID };
+
+    const [
+      orders,
+      total,
+      paidOrders,
+      pendingOrders,
+      processingOrders,
+      dispatchedOrders,
+      deliveredOrders,
+    ] = await prisma.$transaction([
       prisma.order.findMany({
         where,
-        include: {
-          items: true,
-        },
-        orderBy: {
-          createdAt: "desc",
-        },
+        include: { items: true },
+        orderBy: { createdAt: "desc" },
         skip,
         take: limit,
       }),
-
+      prisma.order.count({ where }),
+      prisma.order.count({ where: paidWhere }),
       prisma.order.count({
-        where,
+        where: { ...paidWhere, status: OrderStatus.PENDING },
+      }),
+      prisma.order.count({
+        where: { ...paidWhere, status: OrderStatus.PROCESSING },
+      }),
+      prisma.order.count({
+        where: { ...paidWhere, status: OrderStatus.DISPATCHED },
+      }),
+      prisma.order.count({
+        where: { ...paidWhere, status: OrderStatus.DELIVERED },
       }),
     ]);
 
     res.status(200).json({
       success: true,
       data: orders,
+      summary: {
+        paidOrders,
+        pendingOrders,
+        processingOrders,
+        dispatchedOrders,
+        deliveredOrders,
+      },
       pagination: {
         page,
         limit,
@@ -431,6 +458,92 @@ export async function updateAdminOrderStatus(
 }
 
 /* =========================================================
+   DELETE DELIVERED ADMIN ORDER
+========================================================= */
+
+export async function deleteAdminOrder(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+) {
+  try {
+    const orderId = getRouteParam(req.params.id);
+
+    if (!orderId) {
+      res.status(400).json({
+        success: false,
+        message: "A valid order ID is required.",
+      });
+      return;
+    }
+
+    const existing = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        id: true,
+        status: true,
+        paymentStatus: true,
+        trackingCode: true,
+      },
+    });
+
+    if (!existing) {
+      res.status(404).json({
+        success: false,
+        message: "Order not found.",
+      });
+      return;
+    }
+
+    if (existing.status !== OrderStatus.DELIVERED) {
+      res.status(409).json({
+        success: false,
+        message: "Only delivered orders can be deleted.",
+      });
+      return;
+    }
+
+    if (existing.paymentStatus !== PaymentStatus.PAID) {
+      res.status(409).json({
+        success: false,
+        message: "Only paid orders can be deleted.",
+      });
+      return;
+    }
+
+    // deleteMany makes the delivered-state check part of the delete itself,
+    // preventing a concurrent status change from bypassing the rule.
+    const result = await prisma.order.deleteMany({
+      where: {
+        id: existing.id,
+        status: OrderStatus.DELIVERED,
+        paymentStatus: PaymentStatus.PAID,
+      },
+    });
+
+    if (result.count !== 1) {
+      res.status(409).json({
+        success: false,
+        message:
+          "The order changed before it could be deleted. Refresh and try again.",
+      });
+      return;
+    }
+
+    res.status(200).json({
+      success: true,
+      message: `Delivered order ${existing.trackingCode} was deleted successfully.`,
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+/* =========================================================
+   ADMIN DASHBOARD STATISTICS
+========================================================= */
+
+/* =========================================================
    ADMIN DASHBOARD STATISTICS
 ========================================================= */
 
@@ -446,23 +559,28 @@ export async function getAdminDashboardStats(
       pendingPayments,
       pendingFulfilment,
       totalTreats,
-      lowStockTreats,
+      activeTreats,
+      outOfStockTreats,
       revenue,
     ] = await Promise.all([
+      // All orders
       prisma.order.count(),
 
+      // Successfully paid orders
       prisma.order.count({
         where: {
           paymentStatus: PaymentStatus.PAID,
         },
       }),
 
+      // Orders awaiting payment
       prisma.order.count({
         where: {
           paymentStatus: PaymentStatus.PENDING,
         },
       }),
 
+      // Paid orders awaiting fulfilment
       prisma.order.count({
         where: {
           paymentStatus: PaymentStatus.PAID,
@@ -476,17 +594,25 @@ export async function getAdminDashboardStats(
         },
       }),
 
+      // All treats, including inactive products
       prisma.treat.count(),
 
+      // Products currently available in the store
       prisma.treat.count({
         where: {
           isActive: true,
-          stock: {
-            lte: 5,
-          },
         },
       }),
 
+      // Active products with zero stock
+      prisma.treat.count({
+        where: {
+          isActive: true,
+          stock: 0,
+        },
+      }),
+
+      // Revenue from successfully paid orders
       prisma.order.aggregate({
         where: {
           paymentStatus: PaymentStatus.PAID,
@@ -505,7 +631,8 @@ export async function getAdminDashboardStats(
         pendingPayments,
         pendingFulfilment,
         totalTreats,
-        lowStockTreats,
+        activeTreats,
+        outOfStockTreats,
         totalRevenue: revenue._sum.totalAmount ?? 0,
       },
     });

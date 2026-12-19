@@ -94,11 +94,28 @@ enum EmailDeliveryStatus {
 }
 
 model Admin {
-  id           String   @id @default(cuid())
-  email        String   @unique
-  passwordHash String
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
+  id                  String               @id @default(cuid())
+  name                String               @default("Store Administrator")
+  email               String               @unique
+  passwordHash        String
+  role                AdminRole            @default(ADMIN)
+  createdAt           DateTime             @default(now())
+  updatedAt           DateTime             @updatedAt
+  passwordResetTokens PasswordResetToken[]
+}
+
+model PasswordResetToken {
+  id        String    @id @default(cuid())
+  adminId   String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId])
+  @@index([expiresAt])
 }
 
 model Treat {
@@ -214,8 +231,33 @@ model EmailOutbox {
   @@index([orderId])
 }
 
+model TreatStockHistory {
+  id            String               @id @default(cuid())
+  treatId       String?
+  treatName     String
+  adjustment    StockAdjustmentType
+  quantity      Int
+  previousStock Int
+  newStock      Int
+  note          String?
+  createdAt     DateTime             @default(now())
+
+  @@index([treatId])
+  @@index([createdAt])
+  @@index([adjustment])
+}
+
 model StoreSetting {
   id          String   @id @default("store")
   deliveryFee Int      @default(1500)
   updatedAt   DateTime @updatedAt
+}
+
+enum StockAdjustmentType {
+  ADD
+  REMOVE
+}
+
+enum AdminRole {
+  ADMIN
 }

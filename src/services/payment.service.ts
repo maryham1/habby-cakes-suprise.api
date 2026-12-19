@@ -3,6 +3,9 @@ import prisma from "../config/prisma";
 
 const PAYSTACK_API_URL = "https://api.paystack.co";
 
+// Payment channels available to Habby Cakes customers.
+const PAYSTACK_PAYMENT_CHANNELS = ["bank_transfer", "card", "ussd"] as const;
+
 export class PaymentServiceError extends Error {
   constructor(
     message: string,
@@ -152,6 +155,10 @@ export async function createPaystackCheckout(orderId: string) {
         currency: "NGN",
         reference,
         callback_url: `${frontendUrl}/payment/success`,
+
+        // Allow Bank Transfer, Card, and USSD.
+        channels: [...PAYSTACK_PAYMENT_CHANNELS],
+
         metadata: {
           order_id: order.id,
           tracking_code: order.trackingCode,
