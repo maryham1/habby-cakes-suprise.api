@@ -1,31 +1,26 @@
-
-import { Bachs, webhooks } from "@bachs/sdk";
+import { randomUUID, createHmac, timingSafeEqual } from "crypto";
 import prisma from "../config/prisma";
 
-const apiKey = process.env.BACHS_API_KEY;
-
-if (!apiKey) {
-  throw new Error("BACHS_API_KEY is missing.");
-}
-
-export const bachs = new Bachs({ apiKey });
+const PAYSTACK_API_URL = "https://api.paystack.co";
 
 export class PaymentServiceError extends Error {
   constructor(
     message: string,
-    public readonly statusCode = 400
+    public readonly statusCode = 400,
   ) {
     super(message);
     this.name = "PaymentServiceError";
   }
 }
 
-function formatNairaAmount(amount: number): string {
-  if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new PaymentServiceError("Invalid payment amount.");
+function getPaystackSecretKey(): string {
+  const key = process.env.PAYSTACK_SECRET_KEY;
+
+  if (!key) {
+    throw new Error("PAYSTACK_SECRET_KEY is missing.");
   }
 
-  return amount.toFixed(2);
+  return key;
 }
 
 function getFrontendUrl(): string {
@@ -37,17 +32,80 @@ function getFrontendUrl(): string {
 
   const url = new URL(value);
 
-  if (
-    process.env.NODE_ENV === "production" &&
-    url.protocol !== "https:"
-  ) {
+  if (process.env.NODE_ENV === "production" && url.protocol !== "https:") {
     throw new Error("FRONTEND_URL must use HTTPS in production.");
   }
 
   return url.origin;
 }
 
-export async function createBachsCheckout(orderId: string) {
+function toKobo(amountInNaira: number): number {
+  if (!Number.isSafeInteger(amountInNaira) || amountInNaira <= 0) {
+    throw new PaymentServiceError("Invalid payment amount.");
+  }
+
+  const amountInKobo = amountInNaira * 100;
+
+  if (!Number.isSafeInteger(amountInKobo)) {
+    throw new PaymentServiceError("Payment amount is too large.");
+  }
+
+  return amountInKobo;
+}
+
+interface PaystackInitializeResponse {
+  status: boolean;
+  message: string;
+  data?: {
+    authorization_url: string;
+    access_code: string;
+    reference: string;
+  };
+}
+
+interface PaystackVerifyResponse {
+  status: boolean;
+  message: string;
+  data?: {
+    id: number;
+    status: string;
+    reference: string;
+    amount: number;
+    currency: string;
+    gateway_response?: string;
+    paid_at?: string;
+    metadata?: Record<string, unknown>;
+  };
+}
+
+async function paystackRequest<T>(
+  endpoint: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const response = await fetch(`${PAYSTACK_API_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${getPaystackSecretKey()}`,
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+  const result = await response.json().catch(() => null);
+
+  if (!response.ok || !result?.status) {
+    const message =
+      typeof result?.message === "string"
+        ? result.message
+        : "Paystack request failed.";
+
+    throw new PaymentServiceError(message, 502);
+  }
+
+  return result as T;
+}
+
+export async function createPaystackCheckout(orderId: string) {
   const order = await prisma.order.findUnique({
     where: { id: orderId },
     include: { items: true },
@@ -66,49 +124,48 @@ export async function createBachsCheckout(orderId: string) {
   ) {
     throw new PaymentServiceError(
       "This order's reservation is no longer valid.",
-      409
+      409,
     );
   }
 
-  if (order.bachsCheckoutId && order.checkoutUrl) {
+  // Reuse a previously initialized checkout where possible.
+  if (order.paymentReference && order.checkoutUrl) {
     return {
-      checkoutId: order.bachsCheckoutId,
       checkoutUrl: order.checkoutUrl,
+      reference: order.paymentReference,
       trackingCode: order.trackingCode,
       totalAmount: order.totalAmount,
       reservationExpiresAt: order.reservationExpiresAt,
     };
   }
 
+  const reference = `habby-${order.id}-${randomUUID()}`;
   const frontendUrl = getFrontendUrl();
 
-  const checkout = await bachs.checkoutSessions.create(
+  const result = await paystackRequest<PaystackInitializeResponse>(
+    "/transaction/initialize",
     {
-      pricing: {
-        currency: "NGN",
-        amount: formatNairaAmount(order.totalAmount),
-      },
-      customer: {
+      method: "POST",
+      body: JSON.stringify({
         email: order.email,
-        name: order.fullName,
-      },
-      success_url: `${frontendUrl}/payment/success`,
-      cancel_url: `${frontendUrl}/payment/cancel`,
-      reference: order.id,
-      metadata: {
-        order_id: order.id,
-        tracking_code: order.trackingCode,
-      },
+        amount: toKobo(order.totalAmount),
+        currency: "NGN",
+        reference,
+        callback_url: `${frontendUrl}/payment/success`,
+        metadata: {
+          order_id: order.id,
+          tracking_code: order.trackingCode,
+        },
+      }),
     },
-    {
-      idempotencyKey: `habby-order-${order.id}`,
-    }
   );
 
-  if (!checkout.checkout_id || !checkout.checkout_url) {
+  const checkout = result.data;
+
+  if (!checkout?.authorization_url || !checkout.reference) {
     throw new PaymentServiceError(
-      "Bachs did not return a checkout URL.",
-      502
+      "Paystack did not return a valid checkout URL.",
+      502,
     );
   }
 
@@ -117,41 +174,111 @@ export async function createBachsCheckout(orderId: string) {
       id: order.id,
       paymentStatus: "PENDING",
       status: "PENDING",
+      paymentReference: null,
       stockReleasedAt: null,
       reservationExpiresAt: { gt: new Date() },
-      bachsCheckoutId: null,
     },
     data: {
-      bachsCheckoutId: checkout.checkout_id,
-      checkoutUrl: checkout.checkout_url,
+      paymentReference: checkout.reference,
+      checkoutUrl: checkout.authorization_url,
     },
   });
 
   if (attached.count !== 1) {
     throw new PaymentServiceError(
       "The order reservation expired or changed before checkout could be attached.",
-      409
+      409,
     );
   }
 
   return {
-    checkoutId: checkout.checkout_id,
-    checkoutUrl: checkout.checkout_url,
+    checkoutUrl: checkout.authorization_url,
+    reference: checkout.reference,
     trackingCode: order.trackingCode,
     totalAmount: order.totalAmount,
     reservationExpiresAt: order.reservationExpiresAt,
   };
 }
 
-export function verifyBachsWebhook(
-  rawBody: string,
-  headers: Record<string, string | string[] | undefined>
-) {
-  const secret = process.env.BACHS_WEBHOOK_SECRET;
-
-  if (!secret) {
-    throw new Error("BACHS_WEBHOOK_SECRET is missing.");
+export async function verifyPaystackTransaction(reference: string) {
+  if (!reference || reference.length > 200) {
+    throw new PaymentServiceError("Invalid payment reference.");
   }
 
-  return webhooks.constructEvent(rawBody, headers, secret);
+  const encodedReference = encodeURIComponent(reference);
+
+  return paystackRequest<PaystackVerifyResponse>(
+    `/transaction/verify/${encodedReference}`,
+    { method: "GET" },
+  );
+}
+
+/**
+ * Verify Paystack's newer timestamped signing-secret signature.
+ */
+export function verifyPaystackSigningSecret(
+  rawBody: Buffer,
+  signatureHeader: string,
+  signingSecret: string,
+): boolean {
+  const fields = signatureHeader.split(",");
+  const timestampField = fields.find((field) => field.trim().startsWith("t="));
+
+  if (!timestampField) return false;
+
+  const timestamp = timestampField.trim().slice(2);
+
+  if (!/^\d+$/.test(timestamp)) return false;
+
+  const timestampSeconds = Number(timestamp);
+  const nowSeconds = Math.floor(Date.now() / 1000);
+
+  if (
+    !Number.isSafeInteger(timestampSeconds) ||
+    Math.abs(nowSeconds - timestampSeconds) > 300
+  ) {
+    return false;
+  }
+
+  const signatures = fields
+    .map((field) => field.trim())
+    .filter((field) => field.startsWith("v1="))
+    .map((field) => field.slice(3).split(":").slice(1).join(":"))
+    .filter((signature) => /^[a-f0-9]{128}$/i.test(signature));
+
+  if (signatures.length === 0) return false;
+
+  const expected = createHmac("sha512", signingSecret)
+    .update(`${timestamp}.${rawBody.toString("utf8")}`)
+    .digest();
+
+  return signatures.some((signature) => {
+    const received = Buffer.from(signature, "hex");
+
+    return (
+      received.length === expected.length && timingSafeEqual(expected, received)
+    );
+  });
+}
+
+/**
+ * Legacy Paystack signature verification.
+ * Keep this available while Paystack transitions your webhooks.
+ */
+export function verifyLegacyPaystackSignature(
+  rawBody: Buffer,
+  signature: string,
+  secretKey: string,
+): boolean {
+  if (!/^[a-f0-9]{128}$/i.test(signature)) {
+    return false;
+  }
+
+  const expected = createHmac("sha512", secretKey).update(rawBody).digest();
+
+  const received = Buffer.from(signature, "hex");
+
+  return (
+    received.length === expected.length && timingSafeEqual(expected, received)
+  );
 }

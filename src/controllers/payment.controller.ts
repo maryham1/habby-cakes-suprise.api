@@ -1,70 +1,173 @@
-
-import type { Request, Response, NextFunction } from "express";
-import { webhooks } from "@bachs/sdk";
+import type { Request, Response } from "express";
 import { Prisma } from "@prisma/client";
 
 import prisma from "../config/prisma";
+import { enqueuePaidOrderEmails } from "../services/email.service";
+import {
+  verifyPaystackTransaction,
+  verifyPaystackSigningSecret,
+  verifyLegacyPaystackSignature,
+} from "../services/payment.service";
 
-interface BachsCollectionSucceededData {
-  charge_id?: string | null;
-  checkout_id?: string | null;
-  reference?: string | null;
-  status?: string;
-  amount?: string;
-  currency?: string;
-  metadata?: Record<string, unknown> | null;
+interface PaystackWebhookEvent {
+  event: string;
+  data: {
+    id: number;
+    status: string;
+    reference: string;
+    amount: number;
+    currency: string;
+    paid_at?: string;
+    metadata?: Record<string, unknown>;
+  };
 }
 
-interface BachsWebhookEvent {
-  id: string;
-  type: string;
-  created_at: string;
-  organization_id: string;
-  data: BachsCollectionSucceededData;
-}
-
-function parseNairaToKobo(amount: string): number | null {
-  if (!/^\d+(\.\d{1,2})?$/.test(amount)) {
-    return null;
-  }
-
-  const [whole, fraction = ""] = amount.split(".");
-  const value =
-    Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
-
-  return Number.isSafeInteger(value) ? value : null;
-}
-
-function getRawBody(req: Request): Buffer | null {
-  const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
-
-  if (Buffer.isBuffer(rawBody)) {
-    return rawBody;
-  }
-
-  if (Buffer.isBuffer(req.body)) {
-    return req.body;
-  }
-
-  return null;
-}
-
-export async function handleBachsWebhook(
-  req: Request,
-  res: Response,
-  _next: NextFunction
+async function markOrderAsPaid(
+  reference: string,
+  transactionId: number,
+  amount: number,
+  currency: string,
+  paidAt?: string,
 ) {
-  const secret = process.env.BACHS_WEBHOOK_SECRET;
+  if (
+    !reference ||
+    !Number.isSafeInteger(transactionId) ||
+    !Number.isSafeInteger(amount) ||
+    currency !== "NGN"
+  ) {
+    throw new Error("Invalid Paystack transaction details.");
+  }
 
-  if (!secret) {
-    console.error("BACHS_WEBHOOK_SECRET is not configured.");
+  await prisma.$transaction(
+    async (tx) => {
+      const order = await tx.order.findFirst({
+        where: {
+          paymentReference: reference,
+          paymentProvider: "PAYSTACK",
+        },
+        include: {
+          items: true,
+        },
+      });
+
+      if (!order) {
+        throw new Error(`No order found for payment reference ${reference}.`);
+      }
+
+      if (order.totalAmount * 100 !== amount) {
+        throw new Error(`Payment amount mismatch for order ${order.id}.`);
+      }
+
+      // Do not process an already paid order again.
+      if (order.paymentStatus === "PAID") {
+        return;
+      }
+
+      const now = new Date();
+
+      if (
+        order.paymentStatus !== "PENDING" ||
+        order.status !== "PENDING" ||
+        order.stockReleasedAt !== null ||
+        !order.reservationExpiresAt ||
+        order.reservationExpiresAt <= now
+      ) {
+        throw new Error(
+          `Order ${order.id} is no longer eligible for automatic fulfilment. Reconciliation is required.`,
+        );
+      }
+
+      const updated = await tx.order.updateMany({
+        where: {
+          id: order.id,
+          paymentStatus: "PENDING",
+          status: "PENDING",
+          paymentReference: reference,
+          stockReleasedAt: null,
+          reservationExpiresAt: { gt: now },
+        },
+        data: {
+          paymentStatus: "PAID",
+          providerTransactionId: String(transactionId),
+          paidAt: paidAt ? new Date(paidAt) : now,
+        },
+      });
+
+      if (updated.count !== 1) {
+        throw new Error(
+          `Order ${order.id} changed before payment could be recorded.`,
+        );
+      }
+
+      // Queue both confirmation emails in the same database transaction.
+      await enqueuePaidOrderEmails(tx, {
+        ...order,
+        paymentStatus: "PAID",
+        providerTransactionId: String(transactionId),
+        paidAt: paidAt ? new Date(paidAt) : now,
+      });
+    },
+    {
+      isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+    },
+  );
+}
+
+export async function verifyPaymentCallback(req: Request, res: Response) {
+  try {
+    const reference =
+      typeof req.query.reference === "string" ? req.query.reference.trim() : "";
+
+    if (!reference) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment reference is required.",
+      });
+    }
+
+    const result = await verifyPaystackTransaction(reference);
+    const payment = result.data;
+
+    if (
+      !payment ||
+      payment.status !== "success" ||
+      payment.reference !== reference ||
+      payment.currency !== "NGN"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Payment has not been confirmed.",
+      });
+    }
+
+    await markOrderAsPaid(
+      payment.reference,
+      payment.id,
+      payment.amount,
+      payment.currency,
+      payment.paid_at,
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Payment verified successfully.",
+      data: {
+        reference: payment.reference,
+        status: "PAID",
+      },
+    });
+  } catch (error) {
+    console.error("Paystack payment verification failed:", error);
 
     return res.status(500).json({
-      message: "Webhook configuration error.",
+      success: false,
+      message: "We could not verify this payment yet. Please try again.",
     });
   }
+}
 
-  const rawBody = getRawBody(req);
+export async function handlePaystackWebhook(req: Request, res: Response) {
+  const rawBody = Buffer.isBuffer(req.body) ? req.body : null;
 
   if (!rawBody) {
     return res.status(400).json({
@@ -72,87 +175,111 @@ export async function handleBachsWebhook(
     });
   }
 
-  let event: BachsWebhookEvent;
+  const signingSecret = process.env.PAYSTACK_WEBHOOK_SECRET;
+  const secretKey = process.env.PAYSTACK_SECRET_KEY;
+
+  const newSignature = req.headers["paystack-signature"];
+  const oldSignature = req.headers["x-paystack-signature"];
+
+  let validSignature = false;
+
+  if (signingSecret && typeof newSignature === "string") {
+    validSignature = verifyPaystackSigningSecret(
+      rawBody,
+      newSignature,
+      signingSecret,
+    );
+  }
+
+  // Legacy fallback while the signing-secret header is not active.
+  if (
+    !validSignature &&
+    secretKey &&
+    typeof oldSignature === "string" &&
+    !newSignature
+  ) {
+    validSignature = verifyLegacyPaystackSignature(
+      rawBody,
+      oldSignature,
+      secretKey,
+    );
+  }
+
+  if (!validSignature) {
+    return res.status(401).json({
+      message: "Invalid Paystack webhook signature.",
+    });
+  }
+
+  let event: PaystackWebhookEvent;
 
   try {
-    event = webhooks.constructEvent(
-      rawBody,
-      req.headers,
-      secret
-    ) as unknown as BachsWebhookEvent;
-  } catch (error) {
-    console.error("Bachs webhook signature verification failed:", error);
-
+    event = JSON.parse(rawBody.toString("utf8")) as PaystackWebhookEvent;
+  } catch {
     return res.status(400).json({
-      message: "Invalid webhook signature.",
+      message: "Invalid webhook JSON.",
     });
   }
 
-  if (!event.id || !event.type || !event.data) {
+  if (!event.event || !event.data) {
     return res.status(400).json({
-      message: "Invalid webhook event.",
+      message: "Invalid Paystack webhook payload.",
     });
   }
 
-  // Other event types do not change customer orders.
-  if (event.type !== "collection.succeeded") {
+  if (event.event !== "charge.success") {
     return res.status(200).json({
       received: true,
       ignored: true,
-      eventType: event.type,
     });
   }
 
   const payment = event.data;
 
-  const amountInKobo =
-    typeof payment.amount === "string"
-      ? parseNairaToKobo(payment.amount)
-      : null;
-
-  // Narrow the nullable fields before using them in Prisma queries.
-  const orderReference = payment.reference;
-  const checkoutId = payment.checkout_id;
-
   if (
-    payment.status !== "SUCCEEDED" ||
-    payment.currency !== "NGN" ||
-    amountInKobo === null ||
-    typeof orderReference !== "string" ||
-    !orderReference.trim() ||
-    typeof checkoutId !== "string" ||
-    !checkoutId.trim()
+    payment.status !== "success" ||
+    typeof payment.reference !== "string" ||
+    !payment.reference ||
+    !Number.isSafeInteger(payment.id) ||
+    !Number.isSafeInteger(payment.amount) ||
+    payment.currency !== "NGN"
   ) {
-    console.error(
-      "Invalid collection.succeeded payment payload:",
-      event.id
-    );
-
     return res.status(400).json({
-      message: "Payment event is missing required verified fields.",
+      message: "Invalid successful payment payload.",
     });
   }
 
+  const webhookId = `paystack-charge-success-${payment.id}`;
+
   try {
+    // Record the webhook and payment update atomically.
     await prisma.$transaction(
       async (tx) => {
-        // Store the event ID to prevent duplicate processing.
-        await tx.processedWebhook.create({
-          data: {
-            id: event.id,
-            eventType: event.type,
-            status: "RECEIVED",
-            payload: JSON.parse(
-              rawBody.toString("utf8")
-            ) as Prisma.InputJsonValue,
-          },
+        const existing = await tx.processedWebhook.findUnique({
+          where: { id: webhookId },
         });
+
+        if (existing?.status === "PROCESSED") {
+          return;
+        }
+
+        if (!existing) {
+          await tx.processedWebhook.create({
+            data: {
+              id: webhookId,
+              eventType: event.event,
+              status: "RECEIVED",
+              payload: JSON.parse(
+                rawBody.toString("utf8"),
+              ) as Prisma.InputJsonValue,
+            },
+          });
+        }
 
         const order = await tx.order.findFirst({
           where: {
-            id: orderReference,
-            bachsCheckoutId: checkoutId,
-            paymentProvider: "BACHS",
+            paymentReference: payment.reference,
+            paymentProvider: "PAYSTACK",
           },
           include: {
             items: true,
@@ -160,94 +287,84 @@ export async function handleBachsWebhook(
         });
 
         if (!order) {
-          throw new Error(
-            `No matching order found for Bachs event ${event.id}.`
-          );
+          throw new Error(`No order found for reference ${payment.reference}.`);
         }
 
-        // The order amount is stored in naira.
-        // Bachs reports the payment amount as a decimal NGN string.
-        if (order.totalAmount * 100 !== amountInKobo) {
-          throw new Error(
-            `Payment amount mismatch for order ${order.id}.`
-          );
+        if (order.totalAmount * 100 !== payment.amount) {
+          throw new Error(`Payment amount mismatch for order ${order.id}.`);
         }
 
-        // A previously paid order must not be processed again.
-        if (order.paymentStatus === "PAID") {
-          await tx.processedWebhook.update({
-            where: { id: event.id },
+        if (order.paymentStatus !== "PAID") {
+          const now = new Date();
+
+          if (
+            order.paymentStatus !== "PENDING" ||
+            order.status !== "PENDING" ||
+            order.stockReleasedAt !== null ||
+            !order.reservationExpiresAt ||
+            order.reservationExpiresAt <= now
+          ) {
+            throw new Error(
+              `Order ${order.id} requires payment reconciliation.`,
+            );
+          }
+
+          const updated = await tx.order.updateMany({
+            where: {
+              id: order.id,
+              paymentStatus: "PENDING",
+              status: "PENDING",
+              paymentReference: payment.reference,
+              stockReleasedAt: null,
+              reservationExpiresAt: { gt: now },
+            },
             data: {
-              status: "PROCESSED",
-              processedAt: new Date(),
+              paymentStatus: "PAID",
+              providerTransactionId: String(payment.id),
+              paidAt: payment.paid_at ? new Date(payment.paid_at) : now,
             },
           });
 
-          return;
-        }
+          if (updated.count !== 1) {
+            throw new Error(
+              `Order ${order.id} changed during webhook processing.`,
+            );
+          }
 
-        const now = new Date();
-        const reservationExpiresAt = order.reservationExpiresAt;
-
-        // A null or expired reservation cannot be automatically fulfilled.
-        if (
-          order.stockReleasedAt !== null ||
-          reservationExpiresAt === null ||
-          reservationExpiresAt <= now ||
-          order.paymentStatus !== "PENDING"
-        ) {
-          throw new Error(
-            `Order ${order.id} is no longer eligible for automatic fulfilment. Payment requires reconciliation.`
-          );
-        }
-
-        await tx.order.update({
-          where: { id: order.id },
-          data: {
+          await enqueuePaidOrderEmails(tx, {
+            ...order,
             paymentStatus: "PAID",
-            paidAt: now,
-            paymentReference: payment.charge_id ?? checkoutId,
-          },
-        });
+            providerTransactionId: String(payment.id),
+            paidAt: payment.paid_at ? new Date(payment.paid_at) : now,
+          });
+        }
 
-        await tx.processedWebhook.update({
-          where: { id: event.id },
-          data: {
+        await tx.processedWebhook.upsert({
+          where: { id: webhookId },
+          create: {
+            id: webhookId,
+            eventType: event.event,
             status: "PROCESSED",
-            processedAt: now,
+            processedAt: new Date(),
+          },
+          update: {
+            status: "PROCESSED",
+            processedAt: new Date(),
+            lastError: null,
           },
         });
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-      }
+      },
     );
 
     return res.status(200).json({
       received: true,
     });
   } catch (error) {
-    if (
-      error instanceof Prisma.PrismaClientKnownRequestError &&
-      error.code === "P2002"
-    ) {
-      // A unique event ID means this event was already received.
-      const existingEvent = await prisma.processedWebhook.findUnique({
-        where: { id: event.id },
-        select: { id: true },
-      });
+    console.error("Paystack webhook processing failed:", error);
 
-      if (existingEvent) {
-        return res.status(200).json({
-          received: true,
-          duplicate: true,
-        });
-      }
-    }
-
-    console.error("Bachs webhook processing failed:", error);
-
-    // A 500 response allows Bachs to retry the webhook.
     return res.status(500).json({
       message: "Webhook processing failed. Please retry.",
     });

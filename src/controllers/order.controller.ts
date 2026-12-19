@@ -1,4 +1,3 @@
-
 import type { Request, Response, NextFunction } from "express";
 
 import {
@@ -6,17 +5,14 @@ import {
   trackOrderSchema,
 } from "../validators/order.validator";
 
-import {
-  createGuestOrder,
-  trackGuestOrder,
-} from "../services/order.service";
+import { createGuestOrder, trackGuestOrder } from "../services/order.service";
 
-import { createBachsCheckout } from "../services/payment.service";
+import { createPaystackCheckout } from "../services/payment.service";
 
 export async function createOrder(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const parsed = createOrderSchema.safeParse(req.body);
@@ -33,8 +29,7 @@ export async function createOrder(
     const result = await createGuestOrder(parsed.data);
 
     try {
-      // createBachsCheckout expects the order ID as a string.
-      const checkout = await createBachsCheckout(result.order.id);
+      const checkout = await createPaystackCheckout(result.order.id);
 
       res.status(201).json({
         success: true,
@@ -43,6 +38,7 @@ export async function createOrder(
           orderId: result.order.id,
           trackingCode: result.order.trackingCode,
           checkoutUrl: checkout.checkoutUrl,
+          paymentReference: checkout.reference,
           subtotal: result.order.subtotal,
           deliveryFee: result.order.deliveryFee,
           totalAmount: result.order.totalAmount,
@@ -50,9 +46,9 @@ export async function createOrder(
         },
       });
     } catch (paymentError) {
-      // Do not release stock immediately. The checkout request may
-      // have reached Bachs even if the response was lost.
-      // The reservation expiry process handles unpaid orders.
+      // Keep the stock reservation until the existing expiry process
+      // releases it. Do not release stock immediately because the
+      // Paystack initialization request may have succeeded remotely.
       next(paymentError);
     }
   } catch (error) {
@@ -63,7 +59,7 @@ export async function createOrder(
 export async function trackOrder(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const parsed = trackOrderSchema.safeParse({

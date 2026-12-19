@@ -1,21 +1,18 @@
-
 import type { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 
-import {
-  OrderStatus,
-  PaymentStatus,
-} from "@prisma/client";
+import { OrderStatus, PaymentStatus } from "@prisma/client";
 
 import prisma from "../config/prisma";
+import { enqueueDeliveryEmail } from "../services/email.service";
 
 function getJwtSecret(): string {
   const secret = process.env.JWT_SECRET;
 
   if (!secret || secret.length < 32) {
     throw new Error(
-      "JWT_SECRET must be configured with at least 32 characters."
+      "JWT_SECRET must be configured with at least 32 characters.",
     );
   }
 
@@ -34,10 +31,14 @@ function getRouteParam(value: string | string[] | undefined): string | null {
   return null;
 }
 
+/* =========================================================
+   ADMIN LOGIN
+========================================================= */
+
 export async function adminLogin(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const email =
@@ -46,9 +47,7 @@ export async function adminLogin(
         : "";
 
     const password =
-      typeof req.body?.password === "string"
-        ? req.body.password
-        : "";
+      typeof req.body?.password === "string" ? req.body.password : "";
 
     if (!email || !password) {
       res.status(400).json({
@@ -59,7 +58,9 @@ export async function adminLogin(
     }
 
     const admin = await prisma.admin.findUnique({
-      where: { email },
+      where: {
+        email,
+      },
     });
 
     if (!admin) {
@@ -70,10 +71,7 @@ export async function adminLogin(
       return;
     }
 
-    const passwordMatches = await bcrypt.compare(
-      password,
-      admin.passwordHash
-    );
+    const passwordMatches = await bcrypt.compare(password, admin.passwordHash);
 
     if (!passwordMatches) {
       res.status(401).json({
@@ -93,7 +91,7 @@ export async function adminLogin(
         expiresIn: "12h",
         issuer: "habby-cakes-api",
         audience: "habby-cakes-admin",
-      }
+      },
     );
 
     res.status(200).json({
@@ -113,10 +111,14 @@ export async function adminLogin(
   }
 }
 
+/* =========================================================
+   ADMIN PROFILE
+========================================================= */
+
 export async function getAdminProfile(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     if (!req.adminId) {
@@ -128,7 +130,9 @@ export async function getAdminProfile(
     }
 
     const admin = await prisma.admin.findUnique({
-      where: { id: req.adminId },
+      where: {
+        id: req.adminId,
+      },
       select: {
         id: true,
         email: true,
@@ -153,10 +157,14 @@ export async function getAdminProfile(
   }
 }
 
+/* =========================================================
+   GET ADMIN ORDERS
+========================================================= */
+
 export async function getAdminOrders(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const page = Math.max(1, Number(req.query.page) || 1);
@@ -176,10 +184,7 @@ export async function getAdminOrders(
     const validStatuses = Object.values(OrderStatus);
     const validPaymentStatuses = Object.values(PaymentStatus);
 
-    if (
-      status &&
-      !validStatuses.includes(status as OrderStatus)
-    ) {
+    if (status && !validStatuses.includes(status as OrderStatus)) {
       res.status(400).json({
         success: false,
         message: "Invalid order status filter.",
@@ -217,7 +222,10 @@ export async function getAdminOrders(
         skip,
         take: limit,
       }),
-      prisma.order.count({ where }),
+
+      prisma.order.count({
+        where,
+      }),
     ]);
 
     res.status(200).json({
@@ -235,10 +243,14 @@ export async function getAdminOrders(
   }
 }
 
+/* =========================================================
+   GET SINGLE ADMIN ORDER
+========================================================= */
+
 export async function getAdminOrderById(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const orderId = getRouteParam(req.params.id);
@@ -252,7 +264,9 @@ export async function getAdminOrderById(
     }
 
     const order = await prisma.order.findUnique({
-      where: { id: orderId },
+      where: {
+        id: orderId,
+      },
       include: {
         items: true,
       },
@@ -275,10 +289,14 @@ export async function getAdminOrderById(
   }
 }
 
+/* =========================================================
+   UPDATE ORDER STATUS
+========================================================= */
+
 export async function updateAdminOrderStatus(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const orderId = getRouteParam(req.params.id);
@@ -312,7 +330,9 @@ export async function updateAdminOrderStatus(
     }
 
     const existing = await prisma.order.findUnique({
-      where: { id: orderId },
+      where: {
+        id: orderId,
+      },
     });
 
     if (!existing) {
@@ -334,18 +354,9 @@ export async function updateAdminOrderStatus(
     const nextStatus = requestedStatus as OrderStatus;
 
     const allowedTransitions: Record<OrderStatus, OrderStatus[]> = {
-      PENDING: [
-        OrderStatus.PROCESSING,
-        OrderStatus.CANCELLED,
-      ],
-      PROCESSING: [
-        OrderStatus.DISPATCHED,
-        OrderStatus.CANCELLED,
-      ],
-      DISPATCHED: [
-        OrderStatus.DELIVERED,
-        OrderStatus.CANCELLED,
-      ],
+      PENDING: [OrderStatus.PROCESSING, OrderStatus.CANCELLED],
+      PROCESSING: [OrderStatus.DISPATCHED, OrderStatus.CANCELLED],
+      DISPATCHED: [OrderStatus.DELIVERED, OrderStatus.CANCELLED],
       DELIVERED: [],
       CANCELLED: [],
     };
@@ -358,18 +369,49 @@ export async function updateAdminOrderStatus(
       return;
     }
 
-    const updated = await prisma.order.updateMany({
-      where: {
-        id: existing.id,
-        status: existing.status,
-        paymentStatus: PaymentStatus.PAID,
-      },
-      data: {
-        status: nextStatus,
-      },
+    /*
+     * Update the order and queue its delivery email
+     * in one database transaction.
+     */
+    const order = await prisma.$transaction(async (tx) => {
+      const updated = await tx.order.updateMany({
+        where: {
+          id: existing.id,
+          status: existing.status,
+          paymentStatus: PaymentStatus.PAID,
+        },
+        data: {
+          status: nextStatus,
+        },
+      });
+
+      if (updated.count !== 1) {
+        return null;
+      }
+
+      const updatedOrder = await tx.order.findUnique({
+        where: {
+          id: existing.id,
+        },
+        include: {
+          items: true,
+        },
+      });
+
+      if (!updatedOrder) {
+        throw new Error("Updated order could not be retrieved.");
+      }
+
+      // Only queue the delivery email when the order
+      // successfully transitions to DELIVERED.
+      if (nextStatus === OrderStatus.DELIVERED) {
+        await enqueueDeliveryEmail(tx, updatedOrder);
+      }
+
+      return updatedOrder;
     });
 
-    if (updated.count !== 1) {
+    if (!order) {
       res.status(409).json({
         success: false,
         message:
@@ -377,13 +419,6 @@ export async function updateAdminOrderStatus(
       });
       return;
     }
-
-    const order = await prisma.order.findUnique({
-      where: { id: existing.id },
-      include: {
-        items: true,
-      },
-    });
 
     res.status(200).json({
       success: true,
@@ -395,10 +430,14 @@ export async function updateAdminOrderStatus(
   }
 }
 
+/* =========================================================
+   ADMIN DASHBOARD STATISTICS
+========================================================= */
+
 export async function getAdminDashboardStats(
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ) {
   try {
     const [
@@ -442,7 +481,9 @@ export async function getAdminDashboardStats(
       prisma.treat.count({
         where: {
           isActive: true,
-          stock: { lte: 5 },
+          stock: {
+            lte: 5,
+          },
         },
       }),
 

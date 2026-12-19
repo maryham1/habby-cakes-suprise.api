@@ -1,15 +1,21 @@
-
 import { Router } from "express";
 import express from "express";
-import { handleBachsWebhook } from "../controllers/payment.controller";
+
+import {
+  handlePaystackWebhook,
+  verifyPaymentCallback,
+} from "../controllers/payment.controller";
 
 const router = Router();
 
-// Bachs signature verification requires the original, unparsed body.
+// The raw body is essential for Paystack signature verification.
 router.post(
   "/webhook",
   express.raw({ type: "application/json" }),
-  handleBachsWebhook
+  handlePaystackWebhook,
 );
+
+// The frontend calls this after Paystack redirects the customer back.
+router.get("/verify", verifyPaymentCallback);
 
 export default router;

@@ -10,25 +10,55 @@ import settingsRoutes from "./routes/settings.routes";
 
 import { errorHandler, notFoundHandler } from "./middleware/error.middleware";
 
+import { startEmailOutboxProcessor } from "./services/email.service";
+
 const app = express();
 
-// CORS
+/* =========================================================
+   CORS
+========================================================= */
+
+const allowedOrigins = "http://localhost:5173"
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL || "http://localhost:5173",
+    origin: (origin, callback) => {
+      // Allow requests without an Origin header, such as
+      // server-to-server webhook requests and health checks.
+      if (!origin || allowedOrigins.includes(origin)) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error("Origin not allowed by CORS."));
+    },
     credentials: true,
   }),
 );
 
-// Bachs webhook must receive the raw request body
-// for signature verification. Register before express.json().
+/* =========================================================
+   BACHS WEBHOOK
+========================================================= */
+
+// IMPORTANT:
+// Register payment routes before express.json().
+// Bachs signature verification requires the raw request body.
 app.use("/api/v1/payments", paymentRoutes);
 
-// General request body parsers
+/* =========================================================
+   GENERAL BODY PARSERS
+========================================================= */
+
 app.use(express.json({ limit: "10kb" }));
 app.use(express.urlencoded({ extended: true }));
 
-// Health check
+/* =========================================================
+   HEALTH CHECK
+========================================================= */
+
 app.get("/api/v1/health", (_req, res) => {
   res.status(200).json({
     success: true,
@@ -36,21 +66,35 @@ app.get("/api/v1/health", (_req, res) => {
   });
 });
 
-// Booking routes
+/* =========================================================
+   PUBLIC ROUTES
+========================================================= */
+
 app.use("/api/v1/bookings", bookingRoutes);
 
-// Shop routes
 app.use("/api/v1/treats", treatRoutes);
 app.use("/api/v1/orders", orderRoutes);
 
-// Admin routes
+/* =========================================================
+   ADMIN ROUTES
+========================================================= */
+
 app.use("/api/v1/admin", adminRoutes);
 app.use("/api/v1/settings", settingsRoutes);
 
-// 404 handler
-app.use(notFoundHandler);
+/* =========================================================
+   ERROR HANDLING
+========================================================= */
 
-// Global error handler
+app.use(notFoundHandler);
 app.use(errorHandler);
+
+/* =========================================================
+   EMAIL OUTBOX PROCESSOR
+========================================================= */
+
+// Starts the background email queue processor.
+// It checks for pending emails and retries failed deliveries.
+startEmailOutboxProcessor();
 
 export default app;
